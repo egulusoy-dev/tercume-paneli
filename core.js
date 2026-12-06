@@ -2,7 +2,7 @@
 // Used by the Supabase Edge Function (automation) and by the dashboard (browser).
 
 export const norm = s => String(s ?? '').replace(/[´`’']/g, "'").replace(/\s+/g, ' ').trim().toLocaleLowerCase('tr');
-export const nums = s => (String(s ?? '').match(/\d+/g) || []).sort().join(',');
+export const nums = s => (String(s ?? '').match(/\d+/g) || []).map(n => n.replace(/^0+(?=\d)/, '')).sort().join(',');
 export const own = (o, k) => (o && Object.prototype.hasOwnProperty.call(o, k) ? o[k] : undefined);
 // Remove control characters that make Word reject the file
 export const clean = s => String(s ?? '').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '');
@@ -33,10 +33,15 @@ Return ONLY JSON:
  "has_stamp": true,
  "document_date": "date printed on the document or ''"
 }
-Rules: every row must have exactly groups.length * sub_columns.length cells. Keep decimal points as printed. Include every row and every line.`;
+Rules: every row must have exactly groups.length * sub_columns.length cells. Keep decimal points as printed. Include every row and every line.
+Labels: copy each label exactly as printed; never invent, shorten or guess a label. If a label is printed in several languages (e.g. "Ülke/Country/Pays/Staat"), keep only the first (Turkish) part as the label.
+Text: copy every sentence completely, including long legal sentences; never summarise. Use "table": null when there is no real grid of rows and columns.
+APOSTILLE: if the document is an apostille, use doc_type "apostille", header_lines ["APOSTILLE", "(Convention de La Haye du 5 octobre 1961)"], body_text [], table null, and put the numbered fields in info with EXACTLY these labels and only the filled-in values: "1. Ülke", "2. İmzalayan", "3. Sıfatı", "4. Mühür/damga sahibi", "5. Yer", "6. Tarih", "7. Onaylayan", "8. No".`;
 
 // Turkish words that should not stay in an Azerbaijani translation
 const TR_ONLY = [/^baba/, /^mühür/, /^sorgu/, /^okul/, /^müdür/, /^öğren/, /^eğitim/, /^ile$/, /^için$/, /^yok$/, /^değil/, /^belge/, /^tarih$/, /^ve$/, /^sınıf/, /^puan/, /^ders$/, /^haftalık/, /^yıl$/, /^ortalama/, /^toplam/, /^ahlâk/, /^bilgisi$/, /^öğretim/];
+
+export const looksTurkish = s => (norm(s).match(/\p{L}+/gu) || []).some(w => TR_ONLY.some(r => r.test(w)));
 
 // ---------- glossary ----------
 export function lookups(G) {
