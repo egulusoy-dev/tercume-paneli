@@ -51,7 +51,44 @@ export function lookups(G) {
   for (const [k, v] of Object.entries(G.not_in_sample_suggested || {})) if (!k.startsWith('_')) suggested[norm(k)] = v;
   for (const [k, v] of Object.entries(G.needs_translator_decision || {})) if (!k.startsWith('_')) open[norm(k)] = v;
   const omit = ((G.omit_notes || {}).patterns || []).map(p => new RegExp(p, 'iu'));
-  return { exact, suggested, open, omit };
+  // approved-sentence memory (saved when the translator approves a job)
+  const memory = Object.create(null), memMask = Object.create(null);
+  for (const [k, v] of Object.entries(G.memory || {})) if (typeof v === 'string' && v.trim()) { memory[k] = v; memMask[maskNums(k)] = { src: k, tgt: v }; }
+  return { exact, suggested, open, omit, memory, memMask };
+}
+const maskNums = s => norm(s).replace(/\d+/g, '#');
+
+// Approved translation of this exact sentence, or of the same sentence with other numbers/dates
+// (numbers are swapped into the old translation in the same order).
+export function memoryHit(L, src) {
+  const k = norm(src);
+  if (!L.memory) return undefined;
+  if (own(L.memory, k) !== undefined) return L.memory[k];
+  const m = own(L.memMask, maskNums(src));
+  if (!m) return undefined;
+  const oldN = m.src.match(/\d+/g) || [], newN = k.match(/\d+/g) || [];
+  if (!oldN.length || oldN.length !== newN.length) return undefined;
+  const runs = [...m.tgt.matchAll(/\d+/g)];
+  let out = '', pos = 0, r = 0;
+  for (let i = 0; i < oldN.length; i++) {
+    while (r < runs.length && runs[r][0] !== oldN[i]) r++;
+    if (r >= runs.length) return undefined;
+    const at = runs[r].index, after = m.tgt[at + oldN[i].length] || '';
+    if (after === '-' || /\p{L}/u.test(after)) return undefined;   // "9-cu": suffix depends on the number
+    out += m.tgt.slice(pos, at) + newN[i]; pos = at + oldN[i].length; r++;
+  }
+  return out + m.tgt.slice(pos);
+}
+
+// Pairs to remember when a job is approved (everything the glossary doesn't already fix)
+export function memoryPairs(doc, tr, G) {
+  const L = lookups(G), out = [];
+  for (const t of collectTexts(doc, L)) {
+    const k = norm(t.src), v = String(own(tr, k) || '').trim();
+    if (!v || norm(v) === k || L.exact[k] !== undefined || L.open[k] || !/\p{L}{2}/u.test(t.src)) continue;
+    out.push([k, v]);
+  }
+  return out;
 }
 export const openOptions = o => o.options || [o.suggested, o.sample].filter(Boolean);
 
@@ -84,6 +121,7 @@ export function glossaryPass(texts, L) {
     if (k in tr) continue;
     if (L.exact[k] !== undefined) tr[k] = L.exact[k];
     else if (L.open[k]) tr[k] = openOptions(L.open[k])[0];
+    else if (memoryHit(L, t.src) !== undefined) tr[k] = memoryHit(L, t.src);
     else if (L.suggested[k]) tr[k] = L.suggested[k];
     else { tr[k] = ''; pending.push(t); }
   }
@@ -98,11 +136,12 @@ export function runChecks(doc, tr, G, dir) {
   for (const t of texts) {
     const k = norm(t.src); if (seen.has(t.where + '|' + k)) continue; seen.add(t.where + '|' + k);
     const out = own(tr, k) || '';
-    const known = L.exact[k] !== undefined;
+    const mem = memoryHit(L, t.src);
+    const known = L.exact[k] !== undefined || (mem !== undefined && mem === out);
     if (L.open[k] && !(G._decided || {})[k]) {
       const opts = openOptions(L.open[k]);
       if (opts.includes(out)) flag(t.where, 'yellow', `Karar verilmemiş terim. Seçenekler: ${opts.map(x => `"${x}"`).join(' / ')}`, k);
-    } else if (L.suggested[k] && out === L.suggested[k]) flag(t.where, 'yellow', `Önerilen terim, onaylayın: "${out}"`, k);
+    } else if (!known && L.suggested[k] && out === L.suggested[k]) flag(t.where, 'yellow', `Önerilen terim, onaylayın: "${out}"`, k);
     if (!out.trim()) { flag(t.where, 'red', 'Çeviri boş', k); continue; }
     if (nums(t.src) !== nums(out)) flag(t.where, 'red', 'Rakamlar orijinalle aynı değil', k);
     if (dir === 'az->tr' && /[əƏqQxX]/.test(out)) flag(t.where, 'red', 'Çevrilmemiş Azerbaycan harfi (ə/q/x)', k);
@@ -260,5 +299,65 @@ function zip(files) {
   const all = [...chunks, ...central, new Uint8Array(end.buffer)];
   const out = new Uint8Array(all.reduce((a, c) => a + c.length, 0)); let p = 0;
   for (const c of all) { out.set(c, p); p += c.length; }
+  return out;
+}
+
+
+// ---------- PDF text layer ----------
+// pdf.js text items -> lines in reading order; wide gaps become " | " so table columns stay apart
+export function layoutText(items) {
+  const parts = items.filter(it => it && typeof it.str === 'string' && it.str.trim() && it.transform)
+    .map(it => ({ s: it.str, x: it.transform[4], y: it.transform[5], w: it.width || 0, h: Math.abs(it.transform[3]) || it.height || 10 }));
+  parts.sort((a, b) => b.y - a.y || a.x - b.x);
+  const lines = [];
+  for (const p of parts) {
+    const ln = lines.find(l => Math.abs(l.y - p.y) < Math.max(2, Math.min(l.h, p.h) * 0.5));
+    if (ln) ln.items.push(p); else lines.push({ y: p.y, h: p.h, items: [p] });
+  }
+  lines.sort((a, b) => b.y - a.y);
+  return lines.map(l => {
+    l.items.sort((a, b) => a.x - b.x);
+    let out = '', end = null;
+    for (const p of l.items) {
+      if (end !== null) { const gap = p.x - end; out += gap > p.h * 1.5 ? ' | ' : gap > p.h * 0.15 && !/\s$/.test(out) && !/^\s/.test(p.s) ? ' ' : ''; }
+      out += p.s; end = p.x + p.w;
+    }
+    return out.replace(/\s+/g, ' ').trim();
+  }).filter(Boolean).join('\n');
+}
+
+// Is the extracted text real (not an empty scan or a broken font encoding)?
+export function usableText(t) {
+  const s = String(t || '').replace(/\s/g, '');
+  if ((s.match(/\p{L}/gu) || []).length < 30) return false;
+  const ok = (s.match(/[\p{L}\p{N}.,:;\/()\-|'"%№#*+]/gu) || []).length;
+  return ok / s.length > 0.9 && !/�/.test(s);
+}
+
+// Every number and name the reader produced must exist in the PDF's own text
+export function textLayerChecks(doc, text) {
+  const out = [];
+  if (!text) return out;
+  const runs = new Set((text.match(/\d+/g) || []).map(n => n.replace(/^0+(?=\d)/, '')));
+  const vals = (text.match(/\d+(?:[.,]\d+)?/g) || []).map(toNum);
+  const words = new Set(norm(text).match(/\p{L}+/gu) || []);
+  const numOk = v => {
+    const r = (String(v).match(/\d+/g) || []).map(n => n.replace(/^0+(?=\d)/, ''));
+    if (r.every(n => runs.has(n))) return true;
+    const x = toNum(v);
+    return x !== null && vals.some(y => y !== null && Math.abs(x - y) < 1e-9);
+  };
+  const red = (where, v) => out.push({ where, level: 'red', source: 'judge', why: `PDF'in kendi metninde "${v}" yok: yanlış okunmuş olabilir. Orijinale bakıp düzeltin.` });
+  for (const x of doc.info || []) {
+    if (/\d/.test(x.value) && !numOk(x.value)) red(x.label, x.value);
+    if (x.kind === 'name') {
+      const miss = (norm(x.value).match(/\p{L}{2,}/gu) || []).filter(w => !words.has(w));
+      if (miss.length) out.push({ where: x.label, level: 'yellow', source: 'judge', why: `İsim PDF metnindekinden farklı olabilir (${miss.join(', ')}). Kontrol edin.` });
+    }
+  }
+  const T = doc.table;
+  if (T && T.rows) for (const r of [...T.rows, ...(T.summary_rows || [])])
+    for (const c of r.cells || []) if (/\d/.test(c) && !numOk(c)) red(r.label, c);
+  for (const s of doc.signatures || []) if (/\d/.test(s.date) && !numOk(s.date)) red(`İmza: ${s.name}`, s.date);
   return out;
 }
