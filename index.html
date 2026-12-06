@@ -91,6 +91,30 @@ async function loadSettings() {
   state.settings = Object.fromEntries(data.map(r => [r.key, r.value]));
 }
 const glossaryFor = dir => state.settings[dir === 'tr->az' ? 'glossary_tr_az' : 'glossary_az_tr'] || {};
+const memKey = dir => dir === 'tr->az' ? 'memory_tr_az' : 'memory_az_tr';
+const memoryFor = dir => state.settings[memKey(dir)] || {};
+
+// PDF -> one JPEG + its embedded text per page (pdf.js is loaded only when a PDF is added)
+const PDFJS = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/';
+let pdfjsLib = null;
+async function pdfPages(file, onPage) {
+  if (!pdfjsLib) {
+    pdfjsLib = await import(PDFJS + 'build/pdf.min.mjs');
+    pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS + 'build/pdf.worker.min.mjs';
+  }
+  const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(await file.arrayBuffer()), cMapUrl: PDFJS + 'cmaps/', cMapPacked: true, standardFontDataUrl: PDFJS + 'standard_fonts/' }).promise;
+  for (let n = 1; n <= pdf.numPages; n++) {
+    const page = await pdf.getPage(n);
+    const base = page.getViewport({ scale: 1 }), scale = Math.min(4, 2400 / Math.max(base.width, base.height));
+    const vp = page.getViewport({ scale }), c = document.createElement('canvas');
+    c.width = Math.round(vp.width); c.height = Math.round(vp.height);
+    const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+    await page.render({ canvasContext: ctx, viewport: vp }).promise;
+    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.9));
+    const text = core.layoutText((await page.getTextContent()).items);
+    onPage({ blob, text: core.usableText(text) ? text : '', name: `${file.name} – s.${n}` });
+  }
+}
 async function saveSetting(key, value) {
   const { error } = await sb.from('nt_settings').upsert({ key, value, updated_at: new Date().toISOString() });
   if (error) throw error;
@@ -189,29 +213,40 @@ function viewNew() {
   const title = h('input', { placeholder: 'Örn: Muhammed Zengin – diploma + transkript' });
   const client = h('input', { placeholder: 'Müşteri adı (isteğe bağlı)' });
   const dir = h('select', {}, Object.entries(DIR).map(([k, v]) => h('option', { value: k, selected: (state.settings.default_direction || {}).value === k }, v)));
-  const input = h('input', { type: 'file', accept: 'image/*', multiple: true, style: 'display:none', onchange: e => add([...e.target.files]) });
+  const input = h('input', { type: 'file', accept: 'image/*,application/pdf', multiple: true, style: 'display:none', onchange: e => { add([...e.target.files]); e.target.value = ''; } });
   const thumbs = h('div', { class: 'thumbs' });
-  const add = list => { files.push(...list.filter(f => f.type.startsWith('image/'))); draw(); };
-  const draw = () => thumbs.replaceChildren(...files.map((f, i) => h('div', {}, h('img', { src: URL.createObjectURL(f) }), h('span', {}, i + 1),
+  // files: [{ file } for photos | { blob, text, name } for PDF pages]
+  const add = async list => {
+    for (const f of list) {
+      if (f.type.startsWith('image/')) { files.push({ file: f, url: URL.createObjectURL(f), name: f.name }); draw(); }
+      else if (f.type === 'application/pdf' || /\.pdf$/i.test(f.name)) {
+        status.textContent = `PDF açılıyor: ${f.name}…`;
+        try { await pdfPages(f, pg => { files.push({ ...pg, url: URL.createObjectURL(pg.blob) }); draw(); }); status.textContent = ''; }
+        catch (e) { status.textContent = 'PDF açılamadı: ' + (e.message || e); }
+      }
+    }
+  };
+  const draw = () => thumbs.replaceChildren(...files.map((f, i) => h('div', {}, h('img', { src: f.url }), h('span', {}, i + 1),
+    f.text ? h('span', { title: 'PDF metni okundu: isimler ve rakamlar birebir alınır', style: 'left:auto;right:4px;top:4px;background:#16a34a' }, 'metin ✓') : '',
     h('button', { class: 'btn sm', style: 'position:absolute;bottom:4px;right:4px', onclick: () => { files.splice(i, 1); draw(); } }, '✕'))));
   const drop = h('div', { class: 'drop', onclick: () => input.click(),
     ondragover: e => e.preventDefault(), ondrop: e => { e.preventDefault(); add([...e.dataTransfer.files]); } },
-    h('div', { style: 'font-size:28px' }, '📄'), h('b', {}, 'Belge fotoğraflarını buraya bırakın veya tıklayın'),
-    h('div', { class: 'mut small' }, 'Her fotoğraf bir sayfa olur. Sıra: yüklediğiniz sıra. Net, düz ve tam sayfa çekin.'));
+    h('div', { style: 'font-size:28px' }, '📄'), h('b', {}, 'Belge fotoğraflarını veya PDF dosyalarını buraya bırakın ya da tıklayın'),
+    h('div', { class: 'mut small' }, 'Her fotoğraf veya PDF sayfası bir sayfa olur. e-Devlet PDF\'i varsa fotoğraf yerine PDF\'i yükleyin: metni birebir okunur, hata çok daha az olur.'));
   const status = h('div', { class: 'mut' });
   const go_ = h('button', { class: 'btn pri', onclick: async () => {
-    if (!files.length) return toast('Önce en az bir fotoğraf ekleyin.');
+    if (!files.length) return toast('Önce en az bir fotoğraf veya PDF ekleyin.');
     go_.disabled = true;
     try {
       const id = crypto.randomUUID(), pages = [];
       for (const [i, f] of files.entries()) {
         status.textContent = `Yükleniyor ${i + 1}/${files.length}…`;
-        const blob = await resizeImage(f), path = `${id}/${String(i + 1).padStart(2, '0')}.jpg`;
+        const blob = f.file ? await resizeImage(f.file) : f.blob, path = `${id}/${String(i + 1).padStart(2, '0')}.jpg`;
         const { error } = await sb.storage.from('nt-docs').upload(path, blob, { contentType: 'image/jpeg' });
         if (error) throw error;
-        pages.push({ path, status: 'queued' });
+        pages.push(f.text ? { path, status: 'queued', text: f.text } : { path, status: 'queued' });
       }
-      const { error } = await sb.from('nt_jobs').insert({ id, title: title.value.trim() || files[0].name, client_name: client.value.trim() || null, direction: dir.value, status: 'processing', pages });
+      const { error } = await sb.from('nt_jobs').insert({ id, title: title.value.trim() || files[0].name.replace(/ – s\.\d+$/, ''), client_name: client.value.trim() || null, direction: dir.value, status: 'processing', pages });
       if (error) throw error;
       status.textContent = 'Çeviri başlatılıyor…';
       const r = await sb.functions.invoke('nt-process', { body: { job_id: id, page: 0 } });
@@ -255,6 +290,7 @@ async function viewJob() {
   if (error) return toast(error.message);
   const main = $('#main');
   const G = glossaryFor(job.direction);
+  const GM = () => ({ ...G, memory: memoryFor(job.direction) });   // glossary + approved sentences
   const footer = (state.settings.footer_template || {}).text || '';
   const working = job.pages.some(p => p.status === 'queued' || p.status === 'processing');
 
@@ -274,7 +310,7 @@ async function viewJob() {
   const issuesOf = p => {
     if (p.status !== 'done') return [];
     const dismissed = new Set(p.dismissed || []);
-    return [...core.runChecks(p.doc, p.tr, G, job.direction), ...(p.judge || []).filter(j => !dismissed.has(j.key + '|' + j.why))]
+    return [...core.runChecks(p.doc, p.tr, GM(), job.direction), ...(p.judge || []).filter(j => !dismissed.has(j.key + '|' + j.why))]
       .sort((a, b) => (a.level === 'red' ? 0 : 1) - (b.level === 'red' ? 0 : 1));
   };
   const allIssues = () => job.pages.flatMap(issuesOf);
@@ -295,7 +331,16 @@ async function viewJob() {
         h('button', { class: 'btn grn', disabled: working, onclick: async () => {
           if (red && !confirm(`${red} kırmızı uyarı var. Yine de onaylansın mı?`)) return;
           await sb.from('nt_jobs').update({ status: 'approved', approved_at: new Date().toISOString(), red, yellow: yel }).eq('id', job.id);
-          job.status = 'approved'; drawHead(); toast('Onaylandı. Word dosyasını indirebilirsiniz.');
+          job.status = 'approved'; drawHead();
+          // remember his approved sentences: next time the same sentence is filled in automatically
+          try {
+            const mem = { ...memoryFor(job.direction) };
+            for (const p of job.pages.filter(p => p.status === 'done'))
+              for (const [k, v] of core.memoryPairs(p.doc, p.tr, G)) { delete mem[k]; mem[k] = v; }
+            const keys = Object.keys(mem); keys.slice(0, Math.max(0, keys.length - 5000)).forEach(k => delete mem[k]);
+            await saveSetting(memKey(job.direction), mem);
+            toast('Onaylandı. Cümleler hafızaya alındı; Word dosyasını indirebilirsiniz.');
+          } catch (e) { toast('Onaylandı, ama hafızaya kaydedilemedi: ' + (e.message || e)); }
         } }, 'Onayla')));
   };
   const download = draft => {
@@ -431,6 +476,7 @@ function viewGlossary() {
   $('#main').append(card);
   const draw = () => {
     const G = structuredClone(glossaryFor(dir)), key = dir === 'tr->az' ? 'glossary_tr_az' : 'glossary_az_tr';
+    const M = structuredClone(memoryFor(dir)); let memDirty = false;
     const q = h('input', { placeholder: 'Sözlükte ara…', style: 'max-width:260px' });
     const list = h('div');
     const drawList = () => {
@@ -455,10 +501,17 @@ function viewGlossary() {
         out.push(h('div', { class: 'tline' }, nk, h('div', { class: 'row', style: 'flex-wrap:nowrap;gap:6px' }, nv,
           h('button', { class: 'btn sm', onclick: () => { if (!nk.value.trim()) return; G[sec] = { ...(G[sec] || {}), [nk.value.trim()]: nv.value.trim() }; dirty(); drawList(); } }, '+ Ekle'))));
       }
+      const mk = Object.keys(M).reverse().filter(k => !term || core.norm(k + ' ' + M[k]).includes(term));
+      out.push(h('h3', {}, `Onaylı cümleler (${mk.length})`),
+        h('p', { class: 'mut small' }, 'Onayladığınız belgelerdeki cümleler. Aynı cümle (veya sadece rakamı/tarihi farklı olanı) tekrar gelince bu çeviri otomatik kullanılır. Yanlış olanı düzeltin veya silin.'));
+      mk.slice(0, 150).forEach(k => out.push(h('div', { class: 'tline' }, h('div', { class: 'src' }, k),
+        h('div', { class: 'row', style: 'flex-wrap:nowrap;gap:6px' }, h('input', { value: M[k], oninput: e => { M[k] = e.target.value; memDirty = true; dirty(); } }),
+          h('button', { class: 'btn sm', onclick: () => { delete M[k]; memDirty = true; dirty(); drawList(); } }, '✕')))));
+      if (mk.length > 150) out.push(h('p', { class: 'mut small' }, `İlk 150 gösteriliyor. Diğerleri için arayın.`));
       list.replaceChildren(...out);
     };
     const saveBtn = h('button', { class: 'btn pri', disabled: true, onclick: async () => {
-      try { await saveSetting(key, G); saveBtn.disabled = true; toast('Sözlük kaydedildi. Yeni belgelerde kullanılacak.'); } catch (e) { toast(e.message); }
+      try { await saveSetting(key, G); if (memDirty) { await saveSetting(memKey(dir), M); memDirty = false; } saveBtn.disabled = true; toast('Sözlük kaydedildi. Yeni belgelerde kullanılacak.'); } catch (e) { toast(e.message); }
     } }, 'Kaydet');
     const dirty = () => { saveBtn.disabled = false; };
     q.oninput = debounce(drawList, 150);
